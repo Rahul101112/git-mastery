@@ -1,4 +1,5 @@
 import { Link } from "@tanstack/react-router";
+import { ApiKeyReveal } from "@/components/api-key-reveal";
 import { RefreshCw, Sparkles } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { TopNav } from "@/components/top-nav";
@@ -12,6 +13,7 @@ import {
   levelMeta,
   scenariosForBand,
   topicMatches,
+  topicStretch,
   type BandId,
 } from "@/lib/practice/bands";
 import { generatePracticeTasks } from "@/lib/practice/generate";
@@ -44,6 +46,7 @@ export function PracticeLab({ initialBand }: { initialBand?: string }) {
   const [pending, setPending] = useState<BandId | null>(null);
   const [stage, setStage] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [progress, setProgress] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
   const [hints, setHints] = useState<Record<string, number>>({});
 
@@ -62,7 +65,7 @@ export function PracticeLab({ initialBand }: { initialBand?: string }) {
   const band = ready && isBandId(storedBand) ? storedBand : initialBand && isBandId(initialBand) ? initialBand : "beginner";
   const difficulty = ready ? storedDifficulty : 4;
   const topic = ready ? storedTopic : "all";
-  const count = ready && (storedCount === 3 || storedCount === 5 || storedCount === 8) ? storedCount : 5;
+  const count = ready ? clampCount(storedCount) : 5;
   const current = bandById(band);
   const generated = ready ? sets[band] : undefined;
   const builtIn = useMemo(() => {
@@ -71,33 +74,89 @@ export function PracticeLab({ initialBand }: { initialBand?: string }) {
     );
   }, [band, topic]);
   const visibleBuiltIn = showAll ? builtIn : builtIn.slice(0, 6);
+  const stretch = topicStretch(band, topic);
 
   async function generate(regenerate: boolean) {
     const requested = band;
-    const params = { level: requested, difficulty, topic, count, regenerate };
+    const target = clampCount(count);
     setPending(requested);
     setStage(0);
     setError(null);
-    const avoid = Object.values(usePracticeLab.getState().sets).flatMap((set) => set?.tasks.map((task) => ({ title: task.title, concepts: task.concepts })) ?? []);
+    setProgress(null);
+    const collected: GeneratedTask[] = [];
+    const seen = new Set<string>();
+    let note: string | undefined;
     try {
-      const result = await generatePracticeTasks({ data: { ...params, avoid } });
-      if (!result.ok) {
-        setError(result.error);
-        return;
+      for (let start = 0; start < target; ) {
+        const ask = Math.min(4, target - start);
+        setProgress(`Checking scenarios ${start + 1}–${Math.min(target, start + ask)} of ${target}.`);
+        const avoid = [
+          ...Object.values(usePracticeLab.getState().sets).flatMap((set) => set?.tasks.map((task) => ({ title: task.title, concepts: task.concepts })) ?? []),
+          ...collected.map((task) => ({ title: task.title, concepts: task.concepts })),
+        ];
+        const result = await generatePracticeTasks({
+          data: {
+            level: requested,
+            difficulty,
+            topic,
+            count: ask,
+            regenerate: regenerate || start > 0,
+            avoid,
+            seed: `${Date.now().toString(36)}-${start}`,
+          },
+        });
+        if (!result.ok) {
+          if (collected.length === 0) {
+            setError(result.error);
+            return;
+          }
+          note = `Saved ${collected.length} of ${target}. ${result.error}`;
+          break;
+        }
+        const fresh = result.tasks.filter((task) => {
+          const key = task.title.toLowerCase();
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        });
+        if (fresh.length === 0) {
+          const why = result.note ?? "No further scenario survived the repository check.";
+          if (collected.length === 0) {
+            setError(why);
+            return;
+          }
+          note = `Saved ${collected.length} of ${target}. ${why}`;
+          break;
+        }
+        collected.push(...fresh);
+        start += ask;
+        if (fresh.length < ask) {
+          note = result.note ?? `Kept ${collected.length} of ${target}. The rest did not match a solvable repository.`;
+          break;
+        }
       }
-      const previous = usePracticeLab.getState().sets[requested]?.tasks.map((task) => task.id).join() ?? "";
-      const nextIds = result.tasks.map((task) => task.id).join();
       saveSet(requested, {
-        tasks: result.tasks,
+        tasks: collected,
         difficulty,
         topic,
-        count,
-        note: previous && previous === nextIds ? "These scenarios are already loaded. Regenerate for a different set." : result.note,
+        count: target,
+        note,
       });
     } catch {
-      setError("The lab could not generate scenarios. The built-in set is unchanged.");
+      if (collected.length > 0) {
+        saveSet(requested, {
+          tasks: collected,
+          difficulty,
+          topic,
+          count: target,
+          note: `Saved ${collected.length} of ${target}. The next batch did not finish.`,
+        });
+      } else {
+        setError("The lab could not finish that request. Try fewer tasks, a lower difficulty, or move this topic up a level. The built-in set is unchanged.");
+      }
     } finally {
       setPending(null);
+      setProgress(null);
     }
   }
 
@@ -173,18 +232,21 @@ export function PracticeLab({ initialBand }: { initialBand?: string }) {
             </label>
             <label className="block text-sm">
               Number of tasks
-              <select
+              <input
+                type="number"
+                min={1}
+                max={100}
+                step={1}
+                inputMode="numeric"
                 value={count}
-                onChange={(event) => setCount(Number(event.target.value))}
+                onChange={(event) => setCount(clampCount(Number(event.target.value)))}
+                aria-label="Number of tasks"
                 className="mt-1 min-h-11 w-full rounded-md border border-line bg-canvas px-3 text-sm text-ink"
-              >
-                <option value={3}>3</option>
-                <option value={5}>5</option>
-                <option value={8}>8</option>
-              </select>
+              />
             </label>
           </div>
-          <p className="mt-3 text-xs text-faint">Capped at 8 so every scenario includes a repository the lab can actually grade.</p>
+          <p className="mt-3 text-xs text-faint">Any number from 1 to 100. Each scenario is built and checked a few at a time, so a large set takes longer.</p>
+          {stretch ? <p className="mt-2 text-xs text-warn">{stretch}</p> : null}
           <div className="mt-4 flex flex-wrap gap-2">
             <button type="button" className="btn btn-primary min-h-11" disabled={pending !== null} onClick={() => generate(false)}>
               <Sparkles className="size-4" />
@@ -200,6 +262,7 @@ export function PracticeLab({ initialBand }: { initialBand?: string }) {
               Regenerate
             </button>
           </div>
+          <ApiKeyReveal />
         </section>
 
         <section className="mt-8" aria-busy={pending === band}>
@@ -210,7 +273,7 @@ export function PracticeLab({ initialBand }: { initialBand?: string }) {
           <p className="mt-1 text-sm text-muted">{current.blurb}</p>
           {pending === band ? (
             <p className="mt-4 rounded-md border border-line bg-panel px-3 py-3 text-sm" role="status">
-              {STAGES[stage]} The rest of the lab stays usable.
+              {progress ?? STAGES[stage]} The rest of the lab stays usable.
             </p>
           ) : null}
           {error ? (
@@ -282,9 +345,9 @@ export function PracticeLab({ initialBand }: { initialBand?: string }) {
 
         <p className="mt-8 text-sm text-muted">
           <Link to="/practice/sandbox" className="text-ink underline decoration-line underline-offset-4">
-            Open the free sandbox
+            Open the sandbox
           </Link>
-          <span> if you want a repository with no goal.</span>
+          <span> to practice with no goal, or load a copy of your own GitHub repository.</span>
         </p>
       </main>
     </div>
@@ -354,6 +417,11 @@ function TaskCard({
       </div>
     </article>
   );
+}
+
+function clampCount(value: number) {
+  if (!Number.isInteger(value)) return 5;
+  return Math.min(100, Math.max(1, value));
 }
 
 function previewTask(task: GeneratedTask) {

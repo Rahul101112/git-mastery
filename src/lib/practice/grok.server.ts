@@ -7,10 +7,10 @@ if (typeof window !== "undefined") {
   throw new Error("Practice generation runs on the server.");
 }
 
-const COUNTS = new Set([3, 5, 8]);
+const CHUNK_MAX = 4;
 const CACHE_MS = 20 * 60 * 1000;
 const WINDOW_MS = 10 * 60 * 1000;
-const MAX_CALLS = 8;
+const MAX_CALLS = 48;
 
 interface CacheEntry {
   at: number;
@@ -24,10 +24,35 @@ let jsonMode: boolean | null = null;
 let inflight = new Map<string, Promise<GenerateResult>>();
 
 export async function runGeneration(input: GenerateRequest): Promise<GenerateResult> {
+  const clientExpiresAt =
+    input && typeof input === "object" && "expiresAt" in input ? (input as { expiresAt?: unknown }).expiresAt : undefined;
   const parsed = sanitize(input);
   if (typeof parsed === "string") return { ok: false, error: parsed };
 
-  const key = `${parsed.level}|${parsed.difficulty}|${parsed.topic}|${parsed.count}`;
+  const apiKey = process.env.XAI_API_KEY?.trim();
+  if (!apiKey) {
+    return { ok: false, error: "New scenarios are not available in this environment yet. The built-in set still works." };
+  }
+  const { readAttestation } = await import("./api-key-attestation.server");
+  const { activateKey, CONFIG_INCOMPLETE } = await import("./xai-key-policy");
+  const { loadProviderFacts } = await import("./xai-key-policy.server");
+  const stored = readAttestation(apiKey);
+  const facts = await loadProviderFacts(apiKey);
+  const decision = activateKey(facts, stored ? { neverExpires: true, noUsageLimit: true } : null, {
+    neverExpires: typeof clientExpiresAt === "boolean" ? clientExpiresAt : false,
+    noUsageLimit: input && typeof input === "object" && "unlimited" in input ? Boolean((input as { unlimited?: unknown }).unlimited) : false,
+  });
+  if (!decision.active) {
+    try {
+      const { setResponseStatus } = await import("@tanstack/react-start/server");
+      setResponseStatus(401);
+    } catch {
+      // Still reject the key when this runs outside a request.
+    }
+    return { ok: false, error: decision.error ?? CONFIG_INCOMPLETE };
+  }
+
+  const key = `${parsed.level}|${parsed.difficulty}|${parsed.topic}|${parsed.count}|${parsed.seed}`;
   if (!parsed.regenerate) {
     const hit = cache.get(key);
     if (hit && Date.now() - hit.at < CACHE_MS) {
@@ -45,13 +70,10 @@ export async function runGeneration(input: GenerateRequest): Promise<GenerateRes
 }
 
 async function produce(
-  parsed: { level: BandId; difficulty: number; topic: string; count: number; regenerate: boolean; avoidTitles: string[] },
+  parsed: { level: BandId; difficulty: number; topic: string; count: number; regenerate: boolean; avoidTitles: string[]; seed: string },
   key: string,
 ): Promise<GenerateResult> {
-  const apiKey = process.env.XAI_API_KEY;
-  if (!apiKey) {
-    return { ok: false, error: "New scenarios are not available in this environment yet. The built-in set still works." };
-  }
+  const apiKey = process.env.XAI_API_KEY?.trim() ?? "";
   if (!allowCall()) {
     return { ok: false, error: "The lab is pausing new generations for a few minutes so it does not burn through the model quota. The built-in scenarios are still here." };
   }
@@ -76,8 +98,27 @@ async function produce(
     }
   }
   if (best.length === 0) {
+    const simpler = await draft(apiKey, {
+      ...parsed,
+      count: Math.min(2, parsed.count),
+      difficulty: Math.min(parsed.difficulty, 5),
+      avoidTitles,
+      repair: `Both previous drafts were rejected. Return ${Math.min(2, parsed.count)} new scenarios that are short enough to pass.\n${errors.slice(0, 4).join("\n")}\nRules: exactly 2 goals. Setup under 12 commands in one repository. No cd, no shell, no submodules, no hooks. Use only cherry-pick, reflog, or bisect. answer.commands is 1 to 4 git commands and must make both goals true. The first goal is false before those commands. Message text is under 40 characters and appears in the answer.`,
+    });
+    if (simpler.ok && simpler.tasks.length > 0) {
+      best = simpler.tasks;
+      errors = simpler.errors;
+    } else if (simpler.ok) {
+      errors = simpler.errors;
+    }
+  }
+  if (best.length === 0) {
     console.error("practice generation rejected", errors.slice(0, 8));
-    return { ok: false, error: "Those scenarios did not survive a repository check. Try again, or lower the difficulty so the setup stays smaller." };
+    const detail = errors[0] ? ` ${errors[0]}` : "";
+    return {
+      ok: false,
+      error: `Those scenarios did not survive a repository check.${detail} Try fewer tasks, a lower difficulty, or a topic this level can finish with ordinary Git commands.`,
+    };
   }
   const clipped = best.slice(0, parsed.count);
   const short = clipped.length < parsed.count ? `Kept ${clipped.length} of ${parsed.count}. The rest did not match a solvable repository.` : undefined;
@@ -194,15 +235,16 @@ function sanitize(input: GenerateRequest) {
   const difficulty = Number(input.difficulty);
   if (!Number.isInteger(difficulty) || difficulty < 1 || difficulty > 10) return "Difficulty must be between 1 and 10.";
   const count = Number(input.count);
-  if (!COUNTS.has(count)) return "Generate 3, 5, or 8 scenarios at a time so each one stays specific.";
+  if (!Number.isInteger(count) || count < 1 || count > CHUNK_MAX) return "Each check builds up to 4 scenarios. Ask again for the next batch.";
   const topic = topicById(typeof input.topic === "string" ? input.topic : "all").id;
+  const seed = typeof input.seed === "string" ? input.seed.replace(/\s+/g, "").slice(0, 48) : "";
   const avoidTitles = Array.isArray(input.avoid)
     ? input.avoid
         .map((item) => (typeof item?.title === "string" ? item.title.replace(/\s+/g, " ").trim() : ""))
         .filter((title) => title.length >= 8 && title.length <= 120)
-        .slice(0, 30)
+        .slice(0, 40)
     : [];
-  return { level: input.level, difficulty, topic, count, regenerate: Boolean(input.regenerate), avoidTitles };
+  return { level: input.level, difficulty, topic, count, regenerate: Boolean(input.regenerate), avoidTitles, seed };
 }
 
 function allowCall() {
