@@ -45,7 +45,8 @@ ${CEILING[input.level]}
 DIFFICULTY ${input.difficulty}/10 (${word}).
 ${DEPTH[word]}
 TOPIC ${topic.id === "all" ? "Vary topics that fit the level. Do not spend the whole set on git init." : topic.label + ". Every scenario must turn on this topic, using only commands allowed at the level. If the topic is beyond the level, stage the same workplace incident and solve it with the allowed commands."}
-NUMBER OF TASKS ${input.count}.
+If the topic is CI/CD, security, GitHub, hooks, worktrees, or submodules, do not invent a pipeline runner, browser, or server. Grade a repository state this sandbox can actually check: a release tag, a rejected token in a file, a pull-request branch, a hook file, a linked worktree, or a submodule path.
+NUMBER OF TASKS ${input.count}. Keep every task short enough to validate. Prefer 2 goals on Easy and 3 otherwise.
 ${salt}
 ${repair}
 AVOID these existing titles and any close paraphrase:
@@ -57,14 +58,17 @@ REQUIRED
 - Hints point at a place to look ("previous positions of HEAD", "the other branch already has the hotfix") and never paste a command line.
 - setup.commands are the starting repository and must all succeed. Do not stop in the middle of a conflict, rebase, or bisect. Leave the learner to start that operation.
 - One command per array entry. Inside JSON, a newline in file contents is the two characters backslash and n, written as \\\\n. Do not put a raw line break inside a command string.
-- answer.commands must reach every goal, in order, when run on that setup. The first goal must be false on the fresh setup.
-- commits_at_least counts every commit in the repository, not just the current branch. head_contains reads a file at the current HEAD and needs path plus text. Checking a commit message uses message, head_message, or log_has. Checking a file on another branch uses ref_contains with ref set to that branch name.
-- status is only untracked, modified, staged, deleted, conflict, or clean.
+- The first goal must be false on the fresh setup. Do not check a branch or file that setup already created unless the answer changes it.
+- Every goal must become true, in order, when answer.commands run. Do not add a leftover-file goal the answer never creates. No cd. No second repository. git commit --allow-empty is allowed.
+- commits_at_least counts every commit in the repository, not just the current branch. head_contains reads a file at the current HEAD and needs path plus text. Checking a commit message uses message, head_message, or log_has with a "text" phrase of 4–60 characters that also appears inside the matching answer commit. Checking a file on another branch uses ref_contains with ref set to that branch name.
+- status is only untracked, modified, staged, deleted, conflict, or clean. Put that word in the "status" field, with "path". Example: {"type":"status","path":"notes.md","status":"untracked"}.
+- A message rule looks like {"type":"log_has","text":"triage notes"}. Never put a full sentence in text. Never use "value" for the status.
 - Prefer head_contains, status, branch, head, clean, commits_at_least, stash_at_least, tag, log_has, diverged, remote_matches_head, ref_contains. Use "ran" only when the state cannot express the action (bisect, reflog).
 - status values: untracked, modified, staged, deleted, conflict.
 - For a remote that already exists, add setup.remote = { "name":"origin", "url":"/remotes/origin.git", "commands":["git init", ...], "track": true }. Those commands build a separate repository. Do not also git remote add origin.
 - For a clone exercise, use setup.catalog with the same url and leave setup.commands empty.
-- No force push, no rebase -i, no sudo, no pipes to other programs.
+- No force push, no rebase -i, no sudo, no pipes to other programs, no cd, no bash, no npm.
+- Expert shape that validates: setup creates main plus one other branch, the goal reads the file on the current branch after the answer, and the answer is a short git command. Example goal {"type":"head_contains","path":"app.txt","text":"fix"}. Example answer ["git cherry-pick hotfix"]. Do not copy the product or the branch names.
 
 RETURN JSON ONLY, matching this shape. The sketch is not a real task. Do not copy it. Do not emit a goal that is already true.
 {"tasks":[{

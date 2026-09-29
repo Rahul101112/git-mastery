@@ -76,4 +76,57 @@ assert.ok(rejected.errors.length > 0);
 const copied: GeneratedTask = validated.tasks[0];
 assert.equal(copied.level, "beginner");
 assert.ok(copied.id.startsWith("gen-beginner-"));
+const sloppy = structuredClone(good) as {
+  tasks: { goals: { rules: Record<string, unknown>[] }[] }[];
+};
+sloppy.tasks[0].goals[1].rules = [
+  { type: "head_contains", path: "index.html", text: "approved headline" },
+  { type: "log_has", message: "Publish homepage headline for the clinic after design review this morning" },
+  { type: "status", path: "pricing.html", value: "modified" },
+  { type: "commits_at_least", count: "2" },
+  { type: "head", branch: "main" },
+];
+const forgiven = validateBatch(sloppy, {
+  level: "beginner",
+  difficulty: 2,
+  topic: "basics",
+  count: 3,
+  avoidTitles: [],
+});
+assert.equal(forgiven.errors.length, 0, forgiven.errors.join("\n"));
+assert.equal(forgiven.tasks.length, 1);
+const messageRule = forgiven.tasks[0].goals[1].rules.find((rule) => rule.type === "log_has");
+assert.equal(messageRule && "text" in messageRule ? messageRule.text : "", "Publish homepage headline");
+assert.equal(proveTask(forgiven.tasks[0]), null);
+
+const extra = structuredClone(good) as { tasks: { goals: { label: string; rules: Record<string, unknown>[] }[] }[] };
+extra.tasks[0].goals.push({
+  label: "A scratch file stays untracked.",
+  rules: [{ type: "status", path: "scratch.md", status: "untracked" }],
+});
+const kept = validateBatch(extra, {
+  level: "beginner",
+  difficulty: 2,
+  topic: "basics",
+  count: 3,
+  avoidTitles: [],
+});
+assert.equal(kept.errors.length, 0, kept.errors.join("\n"));
+assert.equal(kept.tasks[0]?.goals.length, 2);
+
+const leading = structuredClone(good) as { tasks: { goals: { label: string; rules: Record<string, unknown>[] }[] }[] };
+leading.tasks[0].goals.unshift({
+  label: "The repository already exists.",
+  rules: [{ type: "initialized" }],
+});
+const dropped = validateBatch(leading, {
+  level: "beginner",
+  difficulty: 2,
+  topic: "basics",
+  count: 3,
+  avoidTitles: [],
+});
+assert.equal(dropped.errors.length, 0, dropped.errors.join("\n"));
+assert.equal(dropped.tasks[0]?.goals[0]?.label, "Stage only the homepage.");
+
 console.log("practice validate selftest ok");

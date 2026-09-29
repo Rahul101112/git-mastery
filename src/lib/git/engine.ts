@@ -156,8 +156,10 @@ export interface ExecResult {
 type Outcome = { code: number; stdout: string; stderr: string; explanation: string | null; persist?: boolean };
 
 const ALLOW = new Set([
-  "git", "pwd", "ls", "find", "tree", "cat", "head", "tail", "printf", "echo",
+  "git", "pwd", "ls", "ll", "la", "find", "tree", "cat", "head", "tail", "printf", "echo",
   "touch", "mkdir", "cp", "mv", "rm", "sed", "help", "clear", "gh",
+  "date", "whoami", "hostname", "uname", "id", "wc", "grep",
+  "vi", "vim", "nano", "less", "more", "dirname", "basename", "cd", "stat", "du",
 ]);
 
 const DENY = new Set([
@@ -281,9 +283,13 @@ export interface SetupSpec {
   commands: string[];
   remote?: { name: string; url: string; commands: string[]; track?: boolean };
   catalog?: { url: string; commands: string[] };
+  files?: Record<string, string>;
+  branch?: string;
+  message?: string;
 }
 
 export function buildSetup(setup: SetupSpec): Repo {
+  if (setup.files) return loadSnapshot(setup.files, setup.message ?? "Import repository", setup.branch ?? "main");
   let repo = applyCommands(createRepo(), setup.commands);
   if (setup.remote) {
     const remoteRepo = applyCommands(createRepo(), setup.remote.commands);
@@ -292,6 +298,31 @@ export function buildSetup(setup: SetupSpec): Repo {
   if (setup.catalog) {
     const remoteRepo = applyCommands(createRepo(), setup.catalog.commands);
     repo = withCatalog(repo, setup.catalog.url, remoteRepo);
+  }
+  return repo;
+}
+
+export function loadSnapshot(files: Record<string, string>, message: string, branch = "main"): Repo {
+  let repo = execute(createRepo(), "git init").repo;
+  let count = 0;
+  for (const [path, content] of Object.entries(files)) {
+    const norm = normalizePath(path);
+    if (norm === null || norm === "" || norm === ".git" || norm.startsWith(".git/")) continue;
+    if (content.includes("\0")) continue;
+    repo.files[norm] = content;
+    rememberDirs(repo, norm);
+    count += 1;
+  }
+  if (count === 0) return repo;
+  const added = execute(repo, "git add -A -f");
+  if (added.code !== 0) throw new Error(added.stderr || "Could not stage the imported files.");
+  const safe = message.replace(/["\\]/g, "").trim().slice(0, 120) || "Import repository";
+  const committed = execute(added.repo, `git commit -m "${safe}"`);
+  if (committed.code !== 0) throw new Error(committed.stderr || "Could not commit the imported files.");
+  repo = committed.repo;
+  if (branch !== "main" && validRefName(branch)) {
+    const renamed = execute(repo, `git branch -m ${branch}`);
+    if (renamed.code === 0) repo = renamed.repo;
   }
   return repo;
 }
@@ -849,7 +880,7 @@ function runCommand(repo: Repo, argv: { text: string; quoted: boolean }[]): Outc
   if (!ALLOW.has(bin)) {
     return fail(
       `command not found: ${bin}`,
-      "Try git, or a file command such as ls, cat, touch, mkdir, printf, mv, cp, or rm.",
+      "Try git, or a file command such as ls, ll, cat, touch, mkdir, printf, date, vi, mv, cp, or rm.",
     );
   }
   const args = words.slice(1);
@@ -860,21 +891,42 @@ function runCommand(repo: Repo, argv: { text: string; quoted: boolean }[]): Outc
       return success("", null);
     case "pwd":
       return success("/home/learner/repo", "You are always inside the lesson repository.");
+    case "cd":
+      return cmdCd(args);
+    case "date":
+      return success(`${new Date().toUTCString()}\n`, "date prints the clock. It does not change the repository.");
+    case "whoami":
+      return success("learner\n");
+    case "hostname":
+      return success("gitquest\n");
+    case "id":
+      return success("uid=1000(learner) gid=1000(learner)\n");
+    case "uname":
+      return success(args.includes("-a") ? "GitQuest sandbox x86_64\n" : "GitQuest\n");
     case "echo":
       return cmdEcho(args);
     case "printf":
       return cmdPrintf(args);
     case "ls":
       return cmdLs(repo, args);
+    case "ll":
+    case "la":
+      return cmdLs(repo, ["-la", ...args]);
     case "tree":
       return cmdTree(repo, args);
     case "find":
       return cmdFind(repo, args);
     case "cat":
+    case "less":
+    case "more":
       return cmdCat(repo, args);
     case "head":
     case "tail":
-      return cmdHeadTail(repo, bin, args);
+      return cmdHeadTail(repo, bin === "tail" ? "tail" : "head", args);
+    case "wc":
+      return cmdWc(repo, args);
+    case "grep":
+      return cmdGrep(repo, args);
     case "touch":
       return cmdTouch(repo, args);
     case "mkdir":
@@ -886,6 +938,16 @@ function runCommand(repo: Repo, argv: { text: string; quoted: boolean }[]): Outc
       return cmdCopyMove(repo, bin, args);
     case "sed":
       return cmdSed(repo, args);
+    case "vi":
+    case "vim":
+    case "nano":
+      return cmdEditor(repo, bin, args);
+    case "dirname":
+    case "basename":
+      return cmdName(bin, args);
+    case "stat":
+    case "du":
+      return cmdStat(repo, bin, args);
     case "git":
       return cmdGit(repo, args);
     case "gh":
@@ -898,8 +960,9 @@ function runCommand(repo: Repo, argv: { text: string; quoted: boolean }[]): Outc
 const HELP = `GitQuest sandbox
 
 File commands
-  pwd  ls  tree  find  cat  head  tail
-  echo  printf  touch  mkdir  cp  mv  rm  sed
+  pwd  cd  ls  ll  tree  find  cat  less  head  tail  wc  grep
+  echo  printf  touch  mkdir  cp  mv  rm  sed  vi  nano
+  date  whoami  hostname  uname  stat  du  dirname  basename
 
 Git commands
   git init | status | add | commit | log | show | diff
@@ -937,6 +1000,99 @@ function unescape(value: string) {
     .replace(/\\t/g, "\t")
     .replace(/\\r/g, "\r")
     .replace(/\\\\/g, "\\");
+}
+
+function cmdCd(args: string[]): Outcome {
+  const target = args[0] ?? "~";
+  if (!target || target === "~" || target === "." || target === "/home/learner/repo") {
+    return success("", "This sandbox stays in ~/repo. Pass a path to ls, cat, or vi.");
+  }
+  return success("", `GitQuest has one working directory, ~/repo. Look inside that folder with ls ${target}.`);
+}
+
+function cmdEditor(repo: Repo, bin: string, args: string[]): Outcome {
+  if (args.length === 0 || args[0].startsWith("-")) return fail(`${bin}: missing file operand`, "Try vi README.md. It opens in the editor above the prompt.");
+  const path = normalizePath(args[0]);
+  if (path === null || path === "") return fail(`${bin}: invalid path`);
+  if (isDotGit(path)) return fail(`${bin}: refusing to edit .git`);
+  const parent = parentDir(path);
+  if (parent && !directoryExists(repo, parent)) return fail(`${bin}: ${args[0]}: No such file or directory`);
+  if (!(path in repo.files)) repo.files[path] = "";
+  rememberDirs(repo, path);
+  return success("", `Opened ${path}. Edit it in the file tab, then save. Git will not stage it until you git add it.`);
+}
+
+function cmdName(bin: "dirname" | "basename", args: string[]): Outcome {
+  const value = args[0];
+  if (!value) return fail(`${bin}: missing operand`);
+  const parts = value.replace(/\/+$/, "").split("/");
+  if (bin === "basename") return success(`${parts[parts.length - 1] || value}\n`);
+  parts.pop();
+  return success(`${parts.join("/") || "."}\n`);
+}
+
+function cmdWc(repo: Repo, args: string[]): Outcome {
+  const files = args.filter((arg) => !arg.startsWith("-"));
+  if (files.length === 0) return fail("wc: missing file operand");
+  const lines: string[] = [];
+  for (const arg of files) {
+    const path = normalizePath(arg);
+    if (path === null || !(path in repo.files)) return fail(`wc: ${arg}: No such file or directory`);
+    const text = repo.files[path];
+    const lineCount = text === "" ? 0 : text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
+    const words = text.trim() ? text.trim().split(/\s+/).length : 0;
+    lines.push(args.some((flag) => flag.includes("l") && !flag.includes("w") && !flag.includes("c")) ? `${lineCount} ${path}` : `${lineCount} ${words} ${text.length} ${path}`);
+  }
+  return success(lines.join("\n"));
+}
+
+function cmdGrep(repo: Repo, args: string[]): Outcome {
+  let number = false;
+  let insensitive = false;
+  const rest: string[] = [];
+  for (const arg of args) {
+    if (arg === "--") continue;
+    if (arg.startsWith("-") && rest.length === 0) {
+      if (arg.includes("n")) number = true;
+      if (arg.includes("i")) insensitive = true;
+      continue;
+    }
+    rest.push(arg);
+  }
+  const pattern = rest[0];
+  if (!pattern) return fail("grep: missing pattern");
+  const files = rest.slice(1);
+  const targets = files.length > 0 ? files : Object.keys(repo.files).sort();
+  if (targets.length === 0) return fail("grep: no files to search", "Create a file first, or pass a path.");
+  const needle = insensitive ? pattern.toLowerCase() : pattern;
+  const hits: string[] = [];
+  for (const arg of targets) {
+    const path = files.length > 0 ? normalizePath(arg) : arg;
+    if (path === null || !(path in repo.files)) return fail(`grep: ${arg}: No such file or directory`);
+    const rows = repo.files[path].split("\n");
+    rows.forEach((row, index) => {
+      const hay = insensitive ? row.toLowerCase() : row;
+      if (!hay.includes(needle)) return;
+      const prefix = files.length === 1 && !number ? "" : `${path}:`;
+      hits.push(`${prefix}${number ? `${index + 1}:` : ""}${row}`);
+    });
+  }
+  if (hits.length === 0) return { code: 1, stdout: "", stderr: "", explanation: "grep exits 1 when nothing matches. The repository was not changed." };
+  return success(`${hits.join("\n")}\n`);
+}
+
+function cmdStat(repo: Repo, bin: "stat" | "du", args: string[]): Outcome {
+  const files = args.filter((arg) => !arg.startsWith("-"));
+  const targets = files.length > 0 ? files : bin === "du" ? Object.keys(repo.files).sort() : [];
+  if (targets.length === 0) return fail(`${bin}: missing file operand`);
+  const lines: string[] = [];
+  for (const arg of targets) {
+    const path = normalizePath(arg);
+    if (path === null || !(path in repo.files)) return fail(`${bin}: cannot stat '${arg}': No such file or directory`);
+    const size = repo.files[path].length;
+    lines.push(bin === "du" ? `${size}\t${path}` : `File: ${path}\nSize: ${size} bytes`);
+  }
+  return success(lines.join("\n"));
 }
 
 function cmdLs(repo: Repo, args: string[]): Outcome {
@@ -1427,11 +1583,13 @@ function gitCommit(repo: Repo, args: string[]): Outcome {
   if (guard) return guard;
   let all = false;
   let amend = false;
+  let allowEmpty = false;
   const messages: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === "-a" || arg === "--all") all = true;
     else if (arg === "--amend") amend = true;
+    else if (arg === "--allow-empty") allowEmpty = true;
     else if (arg === "-am") {
       all = true;
       messages.push(args[++i] ?? "");
@@ -1468,7 +1626,7 @@ function gitCommit(repo: Repo, args: string[]): Outcome {
   const tree = writeTree(repo, repo.index);
   const headTree = parent && repo.objects[parent]?.type === "commit" ? repo.objects[parent].tree : null;
   const previousMessage = amending && amending.type === "commit" ? amending.message : null;
-  if (tree === headTree && !repo.merging && !(amend && message !== previousMessage)) {
+  if (tree === headTree && !repo.merging && !(amend && message !== previousMessage) && !allowEmpty) {
     return fail(
       "nothing to commit, working tree clean",
       parent ? "The index matches HEAD. Stage a change with git add before committing." : "Stage a file with git add before the first commit.",
@@ -2092,7 +2250,7 @@ function gitRevert(repo: Repo, args: string[]): Outcome {
   if (guard) return guard;
   const mainlineAt = args.indexOf("-m");
   const mainline = mainlineAt >= 0 ? Number(args[mainlineAt + 1]) : null;
-  const rev = args.find((arg, index) => !arg.startsWith("-") && index !== mainlineAt + 1);
+  const rev = args.find((arg, index) => !arg.startsWith("-") && (mainlineAt < 0 || index !== mainlineAt + 1));
   if (!rev) return fail("usage: git revert <commit>");
   const sha = resolveRev(repo, rev);
   if (!sha) return fail(`fatal: bad revision '${rev}'`);

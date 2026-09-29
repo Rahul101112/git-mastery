@@ -28,6 +28,7 @@ export interface GenerateRequest {
   count: number;
   regenerate?: boolean;
   avoid?: { title?: string; concepts?: string[] }[];
+  seed?: string;
 }
 
 export type GenerateResult =

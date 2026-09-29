@@ -45,27 +45,54 @@ export interface PracticeTopic {
 
 export const PRACTICE_TOPICS: PracticeTopic[] = [
   { id: "all", label: "All Git topics", words: [] },
-  { id: "basics", label: "Git basics", words: ["init", "status", "add", "commit", "log", "diff", "restore"] },
+  { id: "basics", label: "Git basics", words: ["init", "status", "add", "commit"] },
+  { id: "areas", label: "Working tree, index, HEAD", words: ["index", "staging", "working tree", "add", "commit"] },
+  { id: "diff", label: "Diff", words: ["diff", "patch", "staged"] },
+  { id: "log", label: "Log and show", words: ["log", "show", "history"] },
+  { id: "commit", label: "Commits", words: ["commit", "message"] },
+  { id: "amend", label: "Amend", words: ["amend"] },
+  { id: "gitignore", label: "Gitignore", words: ["gitignore", "ignore", "untrack"] },
+  { id: "restore", label: "Restore and discard", words: ["restore", "discard"] },
+  { id: "mv", label: "Move and remove", words: ["git mv", "git rm", "rename", "remove"] },
   { id: "branches", label: "Branches", words: ["branch", "switch", "checkout"] },
-  { id: "merge", label: "Merge", words: ["merge", "fast-forward"] },
-  { id: "conflicts", label: "Merge conflicts", words: ["conflict", "merge"] },
+  { id: "detached", label: "Detached HEAD", words: ["detached", "checkout"] },
+  { id: "merge", label: "Merge", words: ["merge", "fast-forward", "no-ff"] },
+  { id: "conflicts", label: "Merge conflicts", words: ["conflict", "marker"] },
   { id: "stash", label: "Stash", words: ["stash"] },
-  { id: "reset", label: "Reset", words: ["reset"] },
+  { id: "reset", label: "Reset", words: ["reset", "soft", "mixed", "hard"] },
   { id: "revert", label: "Revert", words: ["revert"] },
-  { id: "remotes", label: "Remote", words: ["remote", "fetch", "pull", "push", "clone", "origin"] },
-  { id: "github", label: "GitHub", words: ["pull request", "github", "origin", "gh pr"] },
-  { id: "tags", label: "Tags", words: ["tag", "release"] },
+  { id: "remotes", label: "Remotes", words: ["remote", "origin"] },
+  { id: "clone", label: "Clone", words: ["clone"] },
+  { id: "fetch", label: "Fetch and pull", words: ["fetch", "pull"] },
+  { id: "push", label: "Push", words: ["push"] },
+  { id: "github", label: "GitHub and pull requests", words: ["pull request", "github", "gh pr"] },
+  { id: "tags", label: "Tags and releases", words: ["tag", "release", "annotate"] },
   { id: "rebase", label: "Rebase", words: ["rebase"] },
   { id: "cherry-pick", label: "Cherry-pick", words: ["cherry-pick", "cherry pick"] },
   { id: "bisect", label: "Bisect", words: ["bisect"] },
+  { id: "blame", label: "Blame", words: ["blame"] },
   { id: "reflog", label: "Reflog", words: ["reflog"] },
-  { id: "hooks", label: "Hooks", words: ["hook"] },
+  { id: "hooks", label: "Hooks", words: ["hook", "pre-commit"] },
   { id: "worktrees", label: "Worktrees", words: ["worktree"] },
-  { id: "submodules", label: "Submodules", words: ["submodule"] },
-  { id: "internals", label: "Git internals", words: ["object", "blob", "tree", "sha", "rev-parse"] },
-  { id: "cicd", label: "CI/CD", words: ["release", "tag", "deploy", "pipeline", "hotfix"] },
-  { id: "security", label: "Git security", words: ["secret", "credential", "hook", "signed", "remove"] },
+  { id: "submodules", label: "Submodules", words: ["submodule", "gitmodules"] },
+  { id: "config", label: "Config and aliases", words: ["config", "alias", "user.name"] },
+  { id: "internals", label: "Git internals", words: ["object", "blob", "tree", "sha", "rev-parse", "count-objects"] },
+  { id: "cicd", label: "CI/CD", words: ["release", "tag", "deploy", "pipeline", "hotfix", "ci"] },
+  { id: "security", label: "Git security", words: ["secret", "credential", "hook", "token"] },
 ];
+
+const BEGINNER_TOPICS = new Set(["all", "basics", "areas", "diff", "log", "commit", "gitignore", "restore", "mv"]);
+
+export function topicStretch(band: BandId, topicId: string) {
+  if (topicId === "all") return null;
+  if (band === "beginner" && !BEGINNER_TOPICS.has(topicId)) {
+    return "This topic is larger than Beginner. Scenarios are still graded with commands this level can run. If nothing survives that check, switch to Intermediate or Expert.";
+  }
+  if (band === "intermediate" && ["bisect", "hooks", "worktrees", "submodules", "internals", "rebase", "cherry-pick"].includes(topicId)) {
+    return "This topic is graded more reliably on Advanced or Expert. Intermediate will try a smaller version of the same incident.";
+  }
+  return null;
+}
 
 export function isBandId(value: string): value is BandId {
   return (BAND_IDS as readonly string[]).includes(value);

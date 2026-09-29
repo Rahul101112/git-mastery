@@ -45,7 +45,7 @@ export const usePracticeLab = create<PracticeUiState>()(
         const saved = persisted as Partial<PracticeUiState> | undefined;
         const band = saved?.band && isBandId(saved.band) ? saved.band : current.band;
         const difficulty = clamp(saved?.difficulty, 1, 10, current.difficulty);
-        const count = saved?.count === 3 || saved?.count === 5 || saved?.count === 8 ? saved.count : current.count;
+        const count = clamp(saved?.count, 1, 100, current.count);
         const topic = typeof saved?.topic === "string" ? saved.topic : current.topic;
         const sets = saved?.sets && typeof saved.sets === "object" ? saved.sets : {};
         return { ...current, ...saved, band, difficulty, count, topic, sets };

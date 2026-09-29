@@ -5,6 +5,7 @@ const LANES = ["var(--color-accent)", "var(--color-info)", "var(--color-ok)", "v
 
 export function GitGraph({ snap, fresh }: { snap: Snapshot; fresh: string[] }) {
   const layout = useMemo(() => layoutCommits(snap), [snap]);
+  const legend = useMemo(() => branchLegend(snap, layout.nodes), [snap, layout.nodes]);
   const [selected, setSelected] = useState<string | null>(null);
   const active = layout.nodes.find((node) => node.sha === (selected ?? snap.headSha)) ?? null;
 
@@ -17,6 +18,16 @@ export function GitGraph({ snap, fresh }: { snap: Snapshot; fresh: string[] }) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex flex-wrap gap-x-3 gap-y-1 border-b border-line px-3 py-2">
+        {legend.length === 0 ? <span className="text-xs text-faint">No branch labels yet.</span> : null}
+        {legend.map((item, index) => (
+          <span key={`${item.name}-${index}`} className="inline-flex items-center gap-1.5 text-xs text-muted">
+            <span className="inline-block size-2 rounded-full" style={{ background: item.color }} />
+            {item.name}
+            {item.current ? <span className="text-faint">HEAD</span> : null}
+          </span>
+        ))}
+      </div>
       <div className="min-h-0 flex-1 overflow-auto">
         <svg
           width={layout.width}
@@ -37,7 +48,7 @@ export function GitGraph({ snap, fresh }: { snap: Snapshot; fresh: string[] }) {
                 fill="none"
                 stroke={color}
                 strokeWidth="2"
-                opacity={edge.primary ? 0.9 : 0.55}
+                opacity={edge.primary ? 0.9 : 0.45}
               />
             );
           })}
@@ -49,7 +60,7 @@ export function GitGraph({ snap, fresh }: { snap: Snapshot; fresh: string[] }) {
                 <circle
                   cx={node.x}
                   cy={node.y}
-                  r={head ? 11 : 8}
+                  r={head ? 9 : 6}
                   fill="none"
                   stroke={head ? "var(--color-accent)" : "transparent"}
                   strokeWidth="2"
@@ -57,7 +68,7 @@ export function GitGraph({ snap, fresh }: { snap: Snapshot; fresh: string[] }) {
                 <circle
                   cx={node.x}
                   cy={node.y}
-                  r="6"
+                  r="5"
                   fill={color}
                   role="button"
                   tabIndex={0}
@@ -67,12 +78,12 @@ export function GitGraph({ snap, fresh }: { snap: Snapshot; fresh: string[] }) {
                     if (event.key === "Enter" || event.key === " ") setSelected(node.sha);
                   }}
                 />
-                <text x={node.x + 18} y={node.y - 4} fill="var(--color-ink)" fontSize="12" fontFamily="var(--font-mono)">
+                <text x={layout.labelX} y={node.y - 6} fill="var(--color-ink)" fontSize="12" fontFamily="var(--font-mono)">
                   {node.short}
+                  {node.refs.length ? `  ${clip(node.refs.join(" "), 32)}` : ""}
                 </text>
-                <text x={node.x + 18} y={node.y + 12} fill="var(--color-muted)" fontSize="12" fontFamily="var(--font-sans)">
-                  {clip(node.message, 36)}
-                  {node.refs.length ? `  ·  ${node.refs.join(" · ")}` : ""}
+                <text x={layout.labelX} y={node.y + 12} fill="var(--color-muted)" fontSize="12" fontFamily="var(--font-sans)">
+                  {clip(node.message, 48)}
                 </text>
               </g>
             );
@@ -113,7 +124,9 @@ function edgePath(from: { x: number; y: number }, to: { x: number; y: number }) 
 
 function layoutCommits(snap: Snapshot) {
   const commits = snap.commits;
-  if (commits.length === 0) return { nodes: [] as LayoutNode[], edges: [] as { from: string; to: string; primary: boolean }[], width: 280, height: 120 };
+  if (commits.length === 0) {
+    return { nodes: [] as LayoutNode[], edges: [] as { from: string; to: string; primary: boolean }[], width: 280, height: 120, labelX: 48 };
+  }
   const by = new Map(commits.map((commit) => [commit.sha, commit]));
   const depth = new Map<string, number>();
   const measure = (sha: string): number => {
@@ -132,9 +145,10 @@ function layoutCommits(snap: Snapshot) {
   const lane = new Map<string, number>();
   let nextLane = 0;
   const tips = [...snap.branches].sort((a, b) => {
+    if (a.current !== b.current) return a.current ? -1 : 1;
+    if (a.remote !== b.remote) return a.remote ? 1 : -1;
     if (a.name === "main" || a.name === "origin/main") return -1;
     if (b.name === "main" || b.name === "origin/main") return 1;
-    if (a.remote !== b.remote) return a.remote ? 1 : -1;
     return a.name.localeCompare(b.name);
   });
   const walk = (sha: string, preferred: number) => {
@@ -150,20 +164,35 @@ function layoutCommits(snap: Snapshot) {
   };
   for (const tip of tips) walk(tip.sha, lane.get(tip.sha) ?? nextLane++);
   for (const commit of commits) if (!lane.has(commit.sha)) lane.set(commit.sha, nextLane++);
-  const maxDepth = Math.max(...depth.values());
+  const ordered = [...commits].sort((a, b) => {
+    const gap = (depth.get(b.sha) ?? 0) - (depth.get(a.sha) ?? 0);
+    if (gap !== 0) return gap;
+    return b.time - a.time;
+  });
+  const rowOf = new Map(ordered.map((commit, index) => [commit.sha, index]));
   const maxLane = Math.max(...lane.values(), 0);
-  const row = 64;
-  const col = 26;
-  const nodes: LayoutNode[] = commits.map((commit) => ({
+  const row = 58;
+  const col = 28;
+  const labelX = 36 + (maxLane + 1) * col;
+  const nodes: LayoutNode[] = ordered.map((commit) => ({
     ...commit,
     lane: lane.get(commit.sha) ?? 0,
     x: 22 + (lane.get(commit.sha) ?? 0) * col,
-    y: 24 + (maxDepth - (depth.get(commit.sha) ?? 0)) * row,
+    y: 28 + (rowOf.get(commit.sha) ?? 0) * row,
   }));
   const edges = commits.flatMap((commit) =>
     commit.parents.filter((parent) => by.has(parent)).map((parent, index) => ({ from: commit.sha, to: parent, primary: index === 0 })),
   );
-  return { nodes, edges, width: Math.max(300, 36 + maxLane * col + 280), height: 48 + maxDepth * row };
+  return { nodes, edges, width: labelX + 360, height: 36 + Math.max(ordered.length, 1) * row, labelX };
+}
+
+function branchLegend(snap: Snapshot, nodes: LayoutNode[]) {
+  const laneOf = new Map(nodes.map((node) => [node.sha, node.lane]));
+  return snap.branches.slice(0, 8).map((branch) => ({
+    name: branch.remote ? branch.name : branch.name,
+    current: branch.current,
+    color: LANES[(laneOf.get(branch.sha) ?? 0) % LANES.length],
+  }));
 }
 
 type LayoutNode = Snapshot["commits"][number] & { lane: number; x: number; y: number };

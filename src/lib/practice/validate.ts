@@ -37,13 +37,13 @@ export function validateBatch(payload: unknown, context: ValidateContext) {
       errors.push(`Task ${index + 1} (“${parsed.title}”) repeats an existing scenario.`);
       return;
     }
-    const playable = proveTask(parsed);
-    if (playable) {
+    const playable = acceptTask(parsed);
+    if (typeof playable === "string") {
       errors.push(`Task ${index + 1} (“${parsed.title}”): ${playable}`);
       return;
     }
     seen.add(key);
-    tasks.push(parsed);
+    tasks.push(playable);
   });
   return { tasks: tasks.slice(0, context.count), errors };
 }
@@ -63,6 +63,46 @@ export function proveTask(task: GeneratedTask): string | null {
     return `The reference solution stops at ${graded.latched}/${task.goals.length}. ${why}`;
   }
   return null;
+}
+
+function acceptTask(task: GeneratedTask): GeneratedTask | string {
+  let current = task;
+  let lastProblem = "The scenario could not be checked.";
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    if (current.goals.length < 2) return lastProblem;
+    const problem = proveTask(current);
+    if (!problem) return current;
+    lastProblem = problem;
+    if (problem.startsWith("The first goal is already true")) {
+      current = sliceGoals(current, 1);
+      continue;
+    }
+    let repo;
+    try {
+      repo = buildSetup(current.setup);
+    } catch (error) {
+      return error instanceof Error ? error.message : problem;
+    }
+    const graded = gradePhase(repo, current.answer.commands, current.goals);
+    if (graded.latched >= 2 && graded.latched < current.goals.length) {
+      current = sliceGoals(current, 0, graded.latched);
+      continue;
+    }
+    return problem;
+  }
+  return lastProblem;
+}
+
+function sliceGoals(task: GeneratedTask, start: number, end = task.goals.length): GeneratedTask {
+  const goals = task.goals.slice(start, end);
+  const steps = task.steps.slice(start, end);
+  const successCriteria = task.successCriteria.slice(start, end);
+  return {
+    ...task,
+    goals,
+    steps: steps.length ? steps : goals.map((goal) => goal.label),
+    successCriteria: successCriteria.length ? successCriteria : goals.map((goal) => goal.label),
+  };
 }
 
 function parseTask(raw: unknown, context: ValidateContext, index: number): GeneratedTask | string {
@@ -87,7 +127,8 @@ function parseTask(raw: unknown, context: ValidateContext, index: number): Gener
   if (typeof goals === "string") return `${label} goals: ${goals}`;
   const answer = parseAnswer(task.answer);
   if (typeof answer === "string") return `${label} answer: ${answer}`;
-  const leaks = [scenario, objective, ...criteria, ...(steps ?? []), ...goals.map((goal) => goal.label)].filter((text) =>
+  const aligned = alignTexts(goals, answer.commands);
+  const leaks = [scenario, objective, ...criteria, ...(steps ?? []), ...aligned.map((goal) => goal.label)].filter((text) =>
     leaksCommand(text, answer.commands),
   );
   if (leaks.length) return `${label} reveals the exact commands in the story. Describe the situation, not the recipe.`;
@@ -110,7 +151,7 @@ function parseTask(raw: unknown, context: ValidateContext, index: number): Gener
     successCriteria: criteria.length ? criteria : goals.map((goal) => goal.label),
     steps: steps ?? goals.map((goal) => goal.label),
     setup,
-    goals,
+    goals: aligned,
     answer,
     prBranch,
   };
@@ -154,9 +195,13 @@ function parseCommands(value: unknown, label: string, max: number, allowEmpty: b
     if (typeof item !== "string") return `${label} must contain strings.`;
     const command = item.trim().replace(/\r?\n/g, "\\n");
     if (!command || command.length > 220) return `${label} has an empty or huge command.`;
-    if (BANNED.test(command) || command.includes("`") || command.includes("$(")) return `${label} uses a command the sandbox cannot run.`;
+    if (/^cd\b/.test(command)) continue;
+    if (BANNED.test(command) || command.includes("`") || command.includes("$(")) {
+      return `${label} cannot run "${command.slice(0, 90)}". Use printf and git only, in this one repository.`;
+    }
     commands.push(command);
   }
+  if (!allowEmpty && commands.length === 0) return `${label} is empty.`;
   return commands;
 }
 
@@ -170,11 +215,13 @@ function parseGoals(value: unknown): Goal[] | string {
     if (!label) return "a goal label is missing.";
     if (!Array.isArray(goal.rules) || goal.rules.length === 0 || goal.rules.length > 6) return `“${label}” needs 1–6 rules.`;
     const rules: Rule[] = [];
+    const ruleErrors: string[] = [];
     for (const rule of goal.rules) {
       const parsed = parseRule(rule);
-      if (typeof parsed === "string") return `${label}: ${parsed}`;
-      rules.push(parsed);
+      if (typeof parsed === "string") ruleErrors.push(parsed);
+      else rules.push(parsed);
     }
+    if (!rules.length) return `“${label}”: ${ruleErrors[0] ?? "needs a usable rule."}`;
     goals.push({ label, rules });
   }
   return goals;
@@ -192,7 +239,12 @@ function parseAnswer(value: unknown): GeneratedTask["answer"] | string {
 function parseRule(value: unknown): Rule | string {
   const rule = asRecord(value);
   if (!rule || typeof rule.type !== "string") return "rule.type is missing.";
-  const type = rule.type;
+  const aliased = TYPE_ALIASES[rule.type] ?? rule.type;
+  const type = aliased === "head_contains" && safeName(named(rule, ["ref", "branch"])) && !safePath(pathOf(rule))
+    ? "ref_contains"
+    : aliased === "head_contains" && safeName(rule.ref) && safePath(pathOf(rule)) && textOf(rule, 120)
+      ? "ref_contains"
+      : aliased;
   switch (type) {
     case "initialized":
     case "clean":
@@ -205,32 +257,29 @@ function parseRule(value: unknown): Rule | string {
     case "head":
     case "tag":
     case "tag_exists":
-      return typeof rule.name === "string" && safeName(rule.name) ? { type, name: rule.name } : "branch or tag name is invalid.";
+      return safeName(nameOf(rule)) ? { type, name: nameOf(rule) } : "branch or tag name is invalid.";
     case "file_exists":
     case "file_absent":
     case "head_absent":
-      return safePath(rule.path) ? { type, path: String(rule.path) } : "path is invalid.";
+      return safePath(pathOf(rule)) ? { type, path: pathOf(rule) } : "path is invalid.";
     case "file_equals":
-    case "head_equals":
-      return safePath(rule.path) && typeof rule.text === "string" && rule.text.length <= 200
-        ? { type, path: String(rule.path), text: rule.text }
+    case "head_equals": {
+      const text = textOf(rule, 200);
+      return safePath(pathOf(rule)) && text !== null
+        ? { type, path: pathOf(rule), text }
         : "file comparison is invalid.";
+    }
     case "head_contains":
     case "head_lacks":
     case "work_contains": {
-      const text = typeof rule.text === "string" ? rule.text : "";
-      if (type === "head_contains" && safeName(rule.ref) && safePath(rule.path) && text.length > 0 && text.length <= 120) {
-        return { type: "ref_contains", ref: String(rule.ref), path: String(rule.path), text };
-      }
-      if (safePath(rule.path) && text.length > 0 && text.length <= 120) {
-        return { type, path: String(rule.path), text };
-      }
+      const text = textOf(rule, 120);
+      if (safePath(pathOf(rule)) && text) return { type, path: pathOf(rule), text };
       return `${type} needs path and text. Use ref_contains to read another branch, or message / head_message / log_has for a commit message.`;
     }
     case "status": {
-      const status = normalizeStatus(rule.status);
-      return safePath(rule.path) && status
-        ? { type, path: String(rule.path), status }
+      const status = normalizeStatus(rule.status ?? rule.value ?? rule.state ?? rule.kind);
+      return safePath(pathOf(rule)) && status
+        ? { type, path: pathOf(rule), status }
         : "status needs a path and one of: untracked, modified, staged, deleted, conflict, clean.";
     }
     case "commits":
@@ -240,10 +289,10 @@ function parseRule(value: unknown): Rule | string {
     case "stash_count":
     case "head_lines_at_least":
     case "work_lines_at_least": {
-      const count = rule.count;
-      if (typeof count !== "number" || !Number.isInteger(count) || count < 0 || count > 40) return "count is invalid.";
+      const count = countOf(rule);
+      if (count === null) return "count is invalid.";
       if (type === "head_lines_at_least" || type === "work_lines_at_least") {
-        return safePath(rule.path) ? { type, path: String(rule.path), count } : "path is invalid.";
+        return safePath(pathOf(rule)) ? { type, path: pathOf(rule), count } : "path is invalid.";
       }
       return { type, count };
     }
@@ -251,30 +300,35 @@ function parseRule(value: unknown): Rule | string {
     case "log_has":
     case "no_message":
     case "head_message":
-    case "config_name":
-      return typeof rule.text === "string" && rule.text.trim().length > 0 && rule.text.length <= 80
-        ? { type, text: rule.text.trim() }
-        : "text check is invalid.";
+    case "config_name": {
+      const text = textOf(rule, 72);
+      return text
+        ? { type, text }
+        : `${type} needs a short text phrase from the commit message.`;
+    }
     case "remote":
     case "remote_absent":
-      return typeof rule.name === "string" && safeName(rule.name) ? { type, name: rule.name } : "remote name is invalid.";
-    case "diverged":
-      return safeName(rule.a) && safeName(rule.b) ? { type, a: String(rule.a), b: String(rule.b) } : "diverged refs are invalid.";
+      return safeName(nameOf(rule)) ? { type, name: nameOf(rule) } : "remote name is invalid.";
+    case "diverged": {
+      const left = named(rule, ["a", "left", "from"]);
+      const right = named(rule, ["b", "right", "to"]);
+      return safeName(left) && safeName(right) ? { type, a: left, b: right } : "diverged refs are invalid.";
+    }
     case "ref_contains":
     case "ref_lacks":
-      return safeName(rule.ref) && safePath(rule.path) && typeof rule.text === "string" && rule.text.length > 0 && rule.text.length <= 120
-        ? { type, ref: String(rule.ref), path: String(rule.path), text: rule.text }
+      return safeName(named(rule, ["ref", "branch", "name"])) && safePath(pathOf(rule)) && textOf(rule, 120)
+        ? { type, ref: named(rule, ["ref", "branch", "name"]), path: pathOf(rule), text: textOf(rule, 120) as string }
         : "ref content check is invalid.";
     case "remote_matches_head":
     case "remote_matches_branch":
     case "tracking_matches_remote":
     case "remote_no_branch":
-      return safeName(rule.remote) && safeName(rule.branch)
-        ? { type, remote: String(rule.remote), branch: String(rule.branch) }
+      return safeName(rule.remote) && safeName(named(rule, ["branch", "name"]))
+        ? { type, remote: String(rule.remote), branch: named(rule, ["branch", "name"]) }
         : "remote branch check is invalid.";
     case "remote_file_contains":
-      return safeName(rule.remote) && safeName(rule.branch) && safePath(rule.path) && typeof rule.text === "string" && rule.text.length <= 120
-        ? { type, remote: String(rule.remote), branch: String(rule.branch), path: String(rule.path), text: rule.text }
+      return safeName(rule.remote) && safeName(named(rule, ["branch", "name"])) && safePath(pathOf(rule)) && textOf(rule, 120)
+        ? { type, remote: String(rule.remote), branch: named(rule, ["branch", "name"]), path: pathOf(rule), text: textOf(rule, 120) as string }
         : "remote file check is invalid.";
     case "ran":
       return typeof rule.pattern === "string" && rule.pattern.length >= 4 && rule.pattern.length <= 80 && /git|gh/.test(rule.pattern) && safeRegex(rule.pattern)
@@ -282,17 +336,90 @@ function parseRule(value: unknown): Rule | string {
         : "ran pattern must be a short git or gh expression.";
     case "hook":
     case "alias":
-      return typeof rule.name === "string" && safeName(rule.name) ? { type, name: rule.name } : "hook or alias name is invalid.";
+      return safeName(nameOf(rule)) ? { type, name: nameOf(rule) } : "hook or alias name is invalid.";
     case "worktree":
     case "submodule":
-      return safePath(rule.path) ? { type, path: String(rule.path) } : "path is invalid.";
+      return safePath(pathOf(rule)) ? { type, path: pathOf(rule) } : "path is invalid.";
     case "tag_on_remote":
-      return safeName(rule.remote) && safeName(rule.name)
-        ? { type, remote: String(rule.remote), name: String(rule.name) }
+      return safeName(rule.remote) && safeName(nameOf(rule))
+        ? { type, remote: String(rule.remote), name: nameOf(rule) }
         : "tag remote check is invalid.";
     default:
       return `unsupported rule type ${type}.`;
   }
+}
+
+const TYPE_ALIASES: Record<string, string> = {
+  commit_message: "log_has",
+  log_contains: "log_has",
+  log_message: "log_has",
+  message_contains: "log_has",
+  history_contains: "log_has",
+  head_commit_message: "head_message",
+  current_message: "head_message",
+  file_contains: "head_contains",
+  contains: "head_contains",
+  branch_exists: "branch",
+  on_branch: "head",
+  checked_out: "head",
+  file_status: "status",
+};
+
+function alignTexts(goals: Goal[], commands: string[]): Goal[] {
+  const hay = commands.join("\n").toLowerCase();
+  return goals.map((goal) => ({
+    ...goal,
+    rules: goal.rules.map((rule) => {
+      if (rule.type !== "message" && rule.type !== "log_has" && rule.type !== "head_message" && rule.type !== "no_message") return rule;
+      if (hay.includes(rule.text.toLowerCase())) return rule;
+      const words = rule.text.split(/\s+/).filter((word) => word.length >= 4);
+      let best = "";
+      for (let size = Math.min(6, words.length); size >= 1; size -= 1) {
+        for (let start = 0; start <= words.length - size; start += 1) {
+          const phrase = words.slice(start, start + size).join(" ");
+          if (phrase.length >= 4 && hay.includes(phrase.toLowerCase()) && phrase.length > best.length) best = phrase;
+        }
+        if (best) break;
+      }
+      return best ? { ...rule, text: best.slice(0, 72) } : rule;
+    }),
+  }));
+}
+
+function textOf(rule: Record<string, unknown>, max: number) {
+  for (const key of ["text", "message", "contains", "match", "needle", "snippet", "commit", "msg", "content"]) {
+    const value = rule[key];
+    const raw = typeof value === "string" ? value : Array.isArray(value) && typeof value[0] === "string" ? value[0] : "";
+    const text = raw.replace(/\s+/g, " ").trim();
+    if (!text) continue;
+    if (text.length <= max) return text;
+    const slice = text.slice(0, max);
+    const cut = slice.lastIndexOf(" ");
+    return (cut > 12 ? slice.slice(0, cut) : slice).trim();
+  }
+  return null;
+}
+
+function nameOf(rule: Record<string, unknown>) {
+  return named(rule, ["name", "branch", "ref"]);
+}
+
+function named(rule: Record<string, unknown>, keys: string[]) {
+  for (const key of keys) {
+    if (typeof rule[key] === "string") return rule[key] as string;
+  }
+  return "";
+}
+
+function pathOf(rule: Record<string, unknown>) {
+  return named(rule, ["path", "file", "filepath"]);
+}
+
+function countOf(rule: Record<string, unknown>) {
+  const raw = rule.count ?? rule.n ?? rule.min;
+  const count = typeof raw === "number" ? raw : typeof raw === "string" && /^\d+$/.test(raw.trim()) ? Number(raw) : Number.NaN;
+  if (!Number.isInteger(count) || count < 0 || count > 40) return null;
+  return count;
 }
 
 function normalizeStatus(value: unknown) {

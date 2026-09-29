@@ -29,6 +29,15 @@ function nextOf(item: Lesson | null, dest: "lab" | "learn" | "curriculum" | "pra
   return item ? { id: item.id, title: item.title, dest } : null;
 }
 
+function editorTarget(command: string) {
+  const matches = [...command.matchAll(/(?:^|[\n;])\s*(?:vi|vim|nano)\s+("[^"]+"|'[^']+'|\S+)/g)];
+  const raw = matches.at(-1)?.[1];
+  if (!raw) return null;
+  const path = raw.replace(/^['"]|['"]$/g, "").replace(/^\.\//, "");
+  if (!path || path === ".git" || path.startsWith(".git/")) return null;
+  return path;
+}
+
 export function Playground({
   lesson,
   setup,
@@ -148,11 +157,16 @@ export function Playground({
     if (outcome.stderr) push({ kind: "err", text: outcome.stderr.replace(/\n$/, "") });
     if (outcome.explanation) push({ kind: "note", text: outcome.explanation });
     setRepo(outcome.repo);
-    setHistory((prev) => [...prev, command]);
-    if (countAttempt && lesson && !finished.current) attempts.current += 1;
-    if (editor && editor.path in outcome.repo.files && !editor.dirty) {
+    const edited = editorTarget(command);
+    if (edited) {
+      const versions = fileVersions(outcome.repo, edited);
+      setEditor({ path: edited, value: versions.work ?? "", dirty: false });
+      setTab("terminal");
+    } else if (editor && editor.path in outcome.repo.files && !editor.dirty) {
       setEditor({ path: editor.path, value: outcome.repo.files[editor.path], dirty: false });
     }
+    setHistory((prev) => [...prev, command]);
+    if (countAttempt && lesson && !finished.current) attempts.current += 1;
     return outcome.repo;
   }
 
