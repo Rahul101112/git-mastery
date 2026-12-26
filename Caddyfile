@@ -1,0 +1,21 @@
+(common) {
+	encode zstd gzip
+	header {
+		-Server
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+	}
+}
+
+:8080 {
+	import common
+	reverse_proxy app:8080
+}
+
+# Internal listener reached only through the HTTPS tunnel.
+:8081 {
+	import common
+	reverse_proxy app:8080 {
+		header_up X-Forwarded-Proto https
+	}
+}
