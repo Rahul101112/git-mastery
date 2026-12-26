@@ -19,3 +19,4 @@ compose.override.yaml
 
 .gitquest-port
 gitquest-root.crt
+.gitquest-local-port

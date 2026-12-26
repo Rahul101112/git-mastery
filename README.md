@@ -20,97 +20,58 @@ Open http://localhost:8080.
 
 ## Run with Docker and Caddy
 
-### Oracle Cloud with direct HTTPS
+### Oracle VM with an existing host Caddy
 
-Use a Linux VM with a public IPv4 address, Docker Compose v2.20.2 or
-newer, curl and ss (iproute2). From the existing docker-caddy checkout:
+Run this inside the existing checkout of the `docker-caddy` branch as an
+administrator. Requires Docker Compose v2.20.2+, Python 3, curl and the
+host Caddy CLI. Existing inbound HTTPS and ACME validation must work.
 
 ```sh
 git pull --ff-only origin docker-caddy
-./run.sh
+./run.sh host
 ```
 
-The launcher checks TCP listeners and Docker port mappings before starting.
+Host Caddy handles public TLS on the existing ports 80 and 443. GitQuest
+publishes one HTTP listener on **127.0.0.1 only**. The launcher reuses its
+current loopback port when possible, including on migration from the older
+public high-port setup. Otherwise Docker assigns an available port. The
+launcher remembers it in `.gitquest-local-port`. Leave all high ports
+closed in Oracle and the VM firewall. No new ingress rules are needed.
 
-- **80 and 443 available** — Caddy serves the hostname on standard HTTPS.
-  Allow TCP 80 and 443 through the Oracle security list or network security
-  group and the VM firewall for public certificate validation and renewal.
-- **Either port occupied or the check unavailable** — GitQuest skips both
-  standard ports. Docker allocates a free host port for HTTPS. Allow only
-  the printed TCP port for GitQuest in Oracle and the VM firewall. Leave
-  the other applications' rules alone. The launcher saves the allocation
-  in `.gitquest-port` and stays in alternate mode even if 80 and 443 temporarily become free.
-  To return to standard mode, delete that file before launching. If another
-  application takes it, update the firewall for the new port.
+The launcher gets the outbound IPv4 via api.ipify.org. For a VM behind NAT
+or a proxy, supply the instance's actual public IPv4 instead, for example
+`PUBLIC_IP=203.0.113.42 ./run.sh host`. The corresponding example hostname
+is `gitquest.203-0-113-42.sslip.io`. This third-party DNS service exposes the
+IP in the name. A stable address requires a stable IP. Caddy obtains and
+renews the public certificate subject to DNS and certificate authority limits.
 
-The alternate URL looks like `https://gitquest.203-0-113-42.sslip.io:32772`.
-It uses **Caddy's private CA** because a public CA cannot validate this
-hostname using HTTP or TLS challenges on a high port. Browsers will warn
-unless they trust that CA. The launcher exports only its public certificate
-to `gitquest-root.crt`. Transfer that file over a trusted channel such as
-SSH. To limit trust to one request, use `curl --cacert gitquest-root.crt URL`
-with the printed URL. Never distribute the CA private key. For visitors
-using standard browser trust, use the existing HTTPS proxy as shown below.
+The launcher checks that `/etc/caddy/Caddyfile` matches the running config
+at `127.0.0.1:2019`. It validates the proposed route, backs up the Caddyfile,
+and gracefully reloads it. It restores the file if the reload command fails.
+It only manages the block between the GitQuest markers. If your service
+uses another Caddyfile, specify `CADDYFILE=/path/to/Caddyfile ./run.sh host`.
+A mismatch or disabled admin endpoint stops automatic integration. In that
+case review the printed block against your actual configuration before
+adding it through your normal Caddy management process.
 
-The launcher does not edit firewall rules or stop unrelated services.
-Use a separate Compose project name for each copy of GitQuest. Keep the
-same name when updating an existing installation.
+The final HTTPS check goes through host Caddy locally. Also check the
+printed URL from another network. If certificate issuance is delayed,
+inspect `journalctl -u caddy -n 80 --no-pager`. Existing applications
+should keep their own routes. The script does not edit firewall rules.
 
-If upgrading from the Quick Tunnel version, run these commands **in the
-existing checkout before updating**. The first removes only the old tunnel.
+### Local use and shutdown
 
-```sh
-docker compose --profile public rm -sf tunnel
-git pull --ff-only origin docker-caddy
-./run.sh
-```
-
-For a fresh checkout of the `docker-caddy` branch, just run `./run.sh`.
-It queries api.ipify.org for the outbound IPv4 address. If the VM uses a
-NAT gateway or a proxy, set the actual public IPv4 from Oracle's instance
-page instead. Replace this example address with yours.
-
-```sh
-PUBLIC_IP=203.0.113.42 ./run.sh
-```
-
-For that example the hostname is `gitquest.203-0-113-42.sslip.io`.
-The free sslip.io DNS service points it directly to the embedded address.
-The hostname exposes your IP and depends on that DNS service. Use a
-reserved Oracle public IP to keep the URL stable across instance changes.
-Public certificate issuance depends on DNS, inbound connectivity and CA
-rate limits. Caddy handles HTTPS redirects, certificate issuance and renewal.
-The `caddy-data` volume keeps the certificate and private key across restarts.
-
-The launcher verifies HTTPS locally using the appropriate CA for each mode.
-Also test the printed link from a different network. If issuance takes longer,
-Caddy keeps retrying. Check `docker compose logs --tail 100 caddy`.
-Use `./run.sh` for upgrades so the public Compose configuration stays enabled.
-Use `./run.sh stop` to stop the stack while preserving volumes.
-
-### Local use and existing web servers
-
-Only Caddy publishes ports. Docker automatically chooses a free loopback
-port for its local HTTP listener. The Node application uses port 8080
-on the Compose network. Run `./run.sh local` for local access only.
-Use `docker compose port caddy 8080` to retrieve the assigned address.
-
-For browser-trusted HTTPS when another web server owns 80 and 443,
-use local mode and add the hostname to that server. For example, with an existing Caddy
-on the host, pick a free loopback port and keep it stable with
-`LOCAL_PORT=49152 ./run.sh local`. Add this site block to the host Caddy
-configuration with your actual address and port, then validate and reload it.
-
-```caddyfile
-gitquest.203-0-113-42.sslip.io {
-    reverse_proxy 127.0.0.1:49152
-}
-```
+Use `./run.sh local` for Docker only. It leaves host Caddy unchanged, so
+an already configured route stays public. Inspect the loopback address
+with `docker compose port caddy 8080`. Before retiring a published
+deployment, remove only its marked block from the host Caddyfile, validate
+and reload Caddy, then run `./run.sh stop`. This avoids leaving a route
+pointing at a port that a different process might later use.
 
 Progress lives in browser storage for each origin. A changed URL or port
 starts a separate progress history. For a consistent local URL, use an
 available port of your choice, for example `LOCAL_PORT=49152 ./run.sh local`.
-Docker will fail if that port is taken. Use a distinct `COMPOSE_PROJECT_NAME`
+A busy port falls back to automatic assignment. Use a distinct `COMPOSE_PROJECT_NAME`
 for each simultaneous copy of the stack.
 
 The Docker build uses Nitro's Node preset. The original Vercel build and
