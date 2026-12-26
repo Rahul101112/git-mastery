@@ -9,17 +9,20 @@ case ${1:-public} in
   *) echo "Usage: ./run.sh [public|local|stop]" >&2; exit 2 ;;
 esac
 
-if [ "$mode" = public ]; then
-  # Keep an existing local deployment running if another service owns HTTP(S).
-  if command -v ss >/dev/null; then
-    for port in 80 443; do
-      if ss -H -ltn "sport = :$port" | grep -q . &&
-         ! docker compose port caddy "$port" 2>/dev/null | grep -q ":$port$"; then
-        echo "TCP $port is in use. See the README for sharing an existing Caddy server." >&2
-        exit 1
-      fi
-    done
+# Check host listeners and Docker mappings (including hosts without docker-proxy).
+# A mapping already held by this project's Caddy can be reused on upgrades.
+port_available() {
+  if docker compose port caddy "${2:-$1}" 2>/dev/null | grep -q ":$1$"; then
+    return 0
   fi
+  if ! listeners=$(ss -H -ltn "sport = :$1" 2>/dev/null); then
+    return 1
+  fi
+  [ -z "$listeners" ] || return 1
+  ! docker ps --format '{{.Ports}}' | grep -q ":$1->"
+}
+
+if [ "$mode" = public ]; then
   ip=${PUBLIC_IP:-}
   if [ -z "$ip" ]; then
     ip=$(curl -4fsS --max-time 10 https://api.ipify.org) || {
@@ -39,23 +42,50 @@ if [ "$mode" = public ]; then
   fi
   GITQUEST_HOST="gitquest.$(printf '%s' "$ip" | tr . -).sslip.io"
   export GITQUEST_HOST
-  export COMPOSE_FILE=compose.yaml:compose.public.yaml
+  if [ ! -f .gitquest-port ] && port_available 80 && port_available 443; then
+    overlay=compose.public.yaml
+    echo "Configuring Caddy for $GITQUEST_HOST on TCP ports 80 and 443."
+  else
+    overlay=compose.alternate.yaml
+    # Docker allocates a port atomically on first use. Reuse it if still free.
+    GITQUEST_PORT=0
+    if [ -f .gitquest-port ]; then
+      saved=$(cat .gitquest-port)
+      if printf '%s\n' "$saved" | grep -Eq '^[1-9][0-9]{3,4}$' &&
+         [ "$saved" -ge 1024 ] && [ "$saved" -le 65535 ] && port_available "$saved" 443; then
+        GITQUEST_PORT=$saved
+      fi
+    fi
+    export GITQUEST_PORT
+    echo "Leaving 80 and 443 alone and using an alternate HTTPS port."
+  fi
+  export COMPOSE_FILE=compose.yaml:$overlay
   if [ -f compose.override.yaml ]; then
     COMPOSE_FILE="$COMPOSE_FILE:compose.override.yaml"
   fi
-  echo "Configuring Caddy for $GITQUEST_HOST on TCP ports 80 and 443."
 fi
 
 docker compose up -d --build --wait app caddy
 echo "Local URL: http://$(docker compose port caddy 8080)"
 [ "$mode" = public ] || exit 0
 
-# Check this host's Caddy directly, even if the VM cannot reach its own public IP.
+# Verify TLS against the correct CA, even on a VM without NAT loopback.
+port=$(docker compose port caddy 443 | head -n 1 | awk -F: '{print $NF}')
 url="https://$GITQUEST_HOST"
+set --
+if [ "$overlay" = compose.alternate.yaml ]; then
+  [ "$port" -gt 1023 ] || exit 1
+  printf '%s\n' "$port" > .gitquest-port
+  url="$url:$port"
+  echo "Allow inbound TCP $port in Oracle and the VM firewall for remote access."
+  echo "Private HTTPS: clients must trust this Caddy CA. Do not ignore certificate warnings."
+  docker compose exec -T caddy cat /data/caddy/pki/authorities/local/root.crt > gitquest-root.crt
+  set -- --cacert gitquest-root.crt
+fi
 for attempt in $(seq 1 30); do
-  if curl --noproxy '*' --resolve "$GITQUEST_HOST:443:127.0.0.1" \
+  if curl --noproxy '*' --resolve "$GITQUEST_HOST:$port:127.0.0.1" "$@" \
       -fs --max-time 4 "$url/" -o /dev/null; then
-    echo "Public URL: $url"
+    echo "GitQuest URL: $url"
     exit 0
   fi
   sleep 3

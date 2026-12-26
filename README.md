@@ -23,10 +23,38 @@ Open http://localhost:8080.
 ### Oracle Cloud with direct HTTPS
 
 Use a Linux VM with a public IPv4 address, Docker Compose v2.20.2 or
-newer and curl. Allow inbound **TCP 80 and 443** in both the Oracle
-subnet security list or network security group and the VM firewall.
-Leave the application port closed. Confirm the VM accepts connections
-on these ports and keep existing SSH access.
+newer, curl and ss (iproute2). From the existing docker-caddy checkout:
+
+```sh
+git pull --ff-only origin docker-caddy
+./run.sh
+```
+
+The launcher checks TCP listeners and Docker port mappings before starting.
+
+- **80 and 443 available** — Caddy serves the hostname on standard HTTPS.
+  Allow TCP 80 and 443 through the Oracle security list or network security
+  group and the VM firewall for public certificate validation and renewal.
+- **Either port occupied or the check unavailable** — GitQuest skips both
+  standard ports. Docker allocates a free host port for HTTPS. Allow only
+  the printed TCP port for GitQuest in Oracle and the VM firewall. Leave
+  the other applications' rules alone. The launcher saves the allocation
+  in `.gitquest-port` and stays in alternate mode even if 80 and 443 temporarily become free.
+  To return to standard mode, delete that file before launching. If another
+  application takes it, update the firewall for the new port.
+
+The alternate URL looks like `https://gitquest.203-0-113-42.sslip.io:32772`.
+It uses **Caddy's private CA** because a public CA cannot validate this
+hostname using HTTP or TLS challenges on a high port. Browsers will warn
+unless they trust that CA. The launcher exports only its public certificate
+to `gitquest-root.crt`. Transfer that file over a trusted channel such as
+SSH. To limit trust to one request, use `curl --cacert gitquest-root.crt URL`
+with the printed URL. Never distribute the CA private key. For visitors
+using standard browser trust, use the existing HTTPS proxy as shown below.
+
+The launcher does not edit firewall rules or stop unrelated services.
+Use a separate Compose project name for each copy of GitQuest. Keep the
+same name when updating an existing installation.
 
 If upgrading from the Quick Tunnel version, run these commands **in the
 existing checkout before updating**. The first removes only the old tunnel.
@@ -54,7 +82,7 @@ Public certificate issuance depends on DNS, inbound connectivity and CA
 rate limits. Caddy handles HTTPS redirects, certificate issuance and renewal.
 The `caddy-data` volume keeps the certificate and private key across restarts.
 
-The launcher waits for a trusted HTTPS response from Caddy on this machine.
+The launcher verifies HTTPS locally using the appropriate CA for each mode.
 Also test the printed link from a different network. If issuance takes longer,
 Caddy keeps retrying. Check `docker compose logs --tail 100 caddy`.
 Use `./run.sh` for upgrades so the public Compose configuration stays enabled.
@@ -67,8 +95,8 @@ port for its local HTTP listener. The Node application uses port 8080
 on the Compose network. Run `./run.sh local` for local access only.
 Use `docker compose port caddy 8080` to retrieve the assigned address.
 
-If another web server owns 80 or 443, leave it running. Use local mode
-and add the hostname to that server. For example, with an existing Caddy
+For browser-trusted HTTPS when another web server owns 80 and 443,
+use local mode and add the hostname to that server. For example, with an existing Caddy
 on the host, pick a free loopback port and keep it stable with
 `LOCAL_PORT=49152 ./run.sh local`. Add this site block to the host Caddy
 configuration with your actual address and port, then validate and reload it.

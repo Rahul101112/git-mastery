@@ -16,3 +16,6 @@ artifacts
 data
 
 compose.override.yaml
+
+.gitquest-port
+gitquest-root.crt

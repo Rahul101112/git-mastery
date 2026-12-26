@@ -1,0 +1,10 @@
+services:
+  caddy:
+    environment:
+      GITQUEST_HOST: "${GITQUEST_HOST:?Start with ./run.sh to set the GitQuest hostname}"
+    command: ["caddy", "run", "--config", "/etc/caddy/alternate.caddy", "--adapter", "caddyfile"]
+    ports:
+      - "${GITQUEST_PORT:-0}:443"
+    volumes:
+      - ./alternate.caddy:/etc/caddy/alternate.caddy:ro
+      - caddy-data:/data
