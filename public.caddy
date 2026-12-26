@@ -1,0 +1,6 @@
+import Caddyfile
+
+{$GITQUEST_HOST} {
+	import common
+	reverse_proxy app:8080
+}

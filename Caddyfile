@@ -11,11 +11,3 @@
 	import common
 	reverse_proxy app:8080
 }
-
-# Internal listener reached only through the HTTPS tunnel.
-:8081 {
-	import common
-	reverse_proxy app:8080 {
-		header_up X-Forwarded-Proto https
-	}
-}
